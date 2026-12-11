@@ -106,6 +106,16 @@ pub trait IUnknownImpl: Send + Sync {
     /// Gets the trust level of the current object.
     unsafe fn GetTrustLevel(&self, value: *mut i32) -> HRESULT;
 
+    /// Whether the object implements [`ComposableImpl`], so `IInspectable` methods must check
+    /// for an outer object.
+    const COMPOSABLE: bool = false;
+
+    /// Returns the controlling outer object if the object is aggregated.
+    #[inline(always)]
+    fn outer(&self) -> Option<InterfaceRef<'_, IInspectable>> {
+        None
+    }
+
     /// Gets a borrowed reference to an interface that is implemented by this ComObject.
     ///
     /// The returned reference does not have an additional reference count.
@@ -165,6 +175,41 @@ impl IUnknown_Vtbl {
             unsafe {
                 let this = (this as *mut *mut c_void).offset(OFFSET) as *mut T;
                 T::Release(this)
+            }
+        }
+        Self {
+            QueryInterface: QueryInterface::<T, OFFSET>,
+            AddRef: AddRef::<T, OFFSET>,
+            Release: Release::<T, OFFSET>,
+        }
+    }
+
+    /// The `IUnknown` vtable of a composable object's inner non-delegating `IInspectable`.
+    pub const fn non_delegating<T: ComposableImpl, const OFFSET: isize>() -> Self {
+        unsafe extern "system" fn QueryInterface<T: ComposableImpl, const OFFSET: isize>(
+            this: *mut c_void,
+            iid: *const GUID,
+            interface: *mut *mut c_void,
+        ) -> HRESULT {
+            unsafe {
+                let this = (this as *mut *mut c_void).offset(OFFSET) as *mut T;
+                (*this).NonDelegatingQueryInterface(iid, interface)
+            }
+        }
+        unsafe extern "system" fn AddRef<T: ComposableImpl, const OFFSET: isize>(
+            this: *mut c_void,
+        ) -> u32 {
+            unsafe {
+                let this = (this as *mut *mut c_void).offset(OFFSET) as *mut T;
+                (*this).NonDelegatingAddRef()
+            }
+        }
+        unsafe extern "system" fn Release<T: ComposableImpl, const OFFSET: isize>(
+            this: *mut c_void,
+        ) -> u32 {
+            unsafe {
+                let this = (this as *mut *mut c_void).offset(OFFSET) as *mut T;
+                T::NonDelegatingRelease(this)
             }
         }
         Self {

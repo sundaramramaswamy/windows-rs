@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    ComposeBase, DYNAMIC_CAST_IID, GUID, HRESULT, IInspectable, IUnknown, Interface, InterfaceRef,
+    ComposeBase, ComposeOuter, DYNAMIC_CAST_IID, GUID, HRESULT, IInspectable, IUnknown, Interface,
+    InterfaceRef,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -35,7 +36,9 @@ struct Layout<const N: usize, B, T> {
 ///
 /// Interface `i` is the address of `vtables[i]`. Interface 0 is the COM identity and the address
 /// of the object, so its vtable must begin with `IUnknown_Vtbl`. `B` is `ComposeBase` for objects
-/// that support composition and `()` otherwise.
+/// that support composition, `ComposeOuter` for composable objects, and `()` otherwise. The last
+/// interface of a composable object is its inner non-delegating `IInspectable`, which is its
+/// identity unless aggregated.
 ///
 /// COM callers update the count and free the object through interface pointers, and composition
 /// writes the base slot, all while shared references exist. The contents are therefore in an
@@ -46,7 +49,7 @@ struct Layout<const N: usize, B, T> {
 pub struct ComCell<const N: usize, B, T>(UnsafeCell<Layout<N, B, T>>);
 
 // SAFETY: shared access reads the vtables and `this`, updates the atomic count, and reads the
-// base slot, which is only written by `compose` before the object is shared.
+// base slot, which is only written by `compose` or `set_outer` before the object is shared.
 unsafe impl<const N: usize, B: Sync, T: Sync> Sync for ComCell<N, B, T> {}
 
 impl<const N: usize, B, T> ComCell<N, B, T> {
@@ -201,6 +204,147 @@ impl<const N: usize, B: ComBase, T> ComCell<N, B, T> {
 
             if let Some(base) = (*self.0.get()).base.get() {
                 return base.query(iid, interface);
+            }
+
+            *interface = null_mut();
+            E_NOINTERFACE
+        }
+    }
+}
+
+impl<const N: usize, T> ComCell<N, ComposeOuter, T> {
+    /// Returns the controlling outer object if the object is aggregated.
+    #[inline(always)]
+    pub fn outer(&self) -> Option<InterfaceRef<'_, IInspectable>> {
+        unsafe {
+            (*self.0.get())
+                .base
+                .get()
+                .map(|outer| InterfaceRef::from_raw(outer))
+        }
+    }
+
+    /// Delegates `IUnknown` and `IInspectable` to `outer`.
+    ///
+    /// # Safety
+    ///
+    /// See [`ComposableImpl::set_outer`].
+    #[inline(always)]
+    pub unsafe fn set_outer(&self, outer: &IInspectable) {
+        unsafe { ComposeOuter::set(&raw mut (*self.0.get()).base, outer) }
+    }
+
+    /// Increments the reference count of the outer object if aggregated, or this object
+    /// otherwise.
+    #[inline(always)]
+    pub fn add_ref(&self) -> u32 {
+        match self.outer() {
+            Some(outer) => unsafe { (outer.vtable().base.AddRef)(outer.as_raw()) },
+            None => self.count().add_ref(),
+        }
+    }
+
+    /// Queries the outer object, or returns `None` if the object is not aggregated.
+    ///
+    /// # Safety
+    ///
+    /// `iid` must be null or readable and `interface` must be null or writable.
+    #[inline(always)]
+    pub unsafe fn query_outer(
+        &self,
+        iid: *const GUID,
+        interface: *mut *mut c_void,
+    ) -> Option<HRESULT> {
+        let outer = self.outer()?;
+        Some(unsafe { (outer.vtable().base.QueryInterface)(outer.as_raw(), iid, interface) })
+    }
+
+    /// Decrements the reference count of the outer object, or returns `None` if the object is
+    /// not aggregated.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a live `ComCell`, which this call may free.
+    #[inline(always)]
+    pub unsafe fn release_outer(this: *mut Self) -> Option<u32> {
+        unsafe {
+            // Copy the pointer, since releasing the outer object may free this one.
+            let outer = (*Self::layout(this)).base.get()?;
+            let outer = InterfaceRef::<IUnknown>::from_raw(outer);
+            Some((outer.vtable().Release)(outer.as_raw()))
+        }
+    }
+
+    /// Implements `QueryInterface` for the inner non-delegating `IInspectable`, which is the last
+    /// interface.
+    ///
+    /// `IUnknown` and `IInspectable` return the non-delegating interface, which is the identity
+    /// unless the object is aggregated. Other interfaces add a reference through `add_ref`, as
+    /// the outer object returns them to its callers. An aggregated object leaves `IAgileObject`,
+    /// `IMarshal`, and weak references to the outer object, since only the outer object knows
+    /// its threading model and lifetime.
+    ///
+    /// # Safety
+    ///
+    /// `iid` must be null or readable and `interface` must be null or writable.
+    #[inline(always)]
+    pub unsafe fn query_non_delegating<Identity: Interface>(
+        &self,
+        iid: *const GUID,
+        interface: *mut *mut c_void,
+        agile: bool,
+        rust_object: Option<usize>,
+        find: impl FnOnce(&GUID) -> Option<usize>,
+    ) -> HRESULT {
+        const {
+            assert!(
+                Identity::INSPECTABLE,
+                "composable objects require an IInspectable identity"
+            );
+        };
+
+        unsafe {
+            if iid.is_null() || interface.is_null() {
+                return E_POINTER;
+            }
+
+            let iid = &*iid;
+
+            if *iid == IUnknown::IID || *iid == IInspectable::IID {
+                *interface = self.interface(N - 1);
+                self.count().add_ref();
+                return HRESULT(0);
+            }
+
+            let aggregated = self.outer().is_some();
+
+            let index = if *iid == DYNAMIC_CAST_IID {
+                rust_object
+            } else if agile && !aggregated && *iid == IAgileObject::IID {
+                Some(0)
+            } else {
+                find(iid)
+            };
+
+            if let Some(index) = index {
+                *interface = self.interface(index);
+                self.add_ref();
+                return HRESULT(0);
+            }
+
+            if !aggregated {
+                #[cfg(windows)]
+                if agile && *iid == IMarshal::IID {
+                    self.count().add_ref();
+                    return marshaler(IUnknown::from_raw(self.interface(0)), interface);
+                }
+
+                let tear_off = self.count().query(iid, self.interface(0), agile);
+
+                if !tear_off.is_null() {
+                    *interface = tear_off;
+                    return HRESULT(0);
+                }
             }
 
             *interface = null_mut();

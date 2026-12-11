@@ -42,6 +42,17 @@ fn invalid_key_values_are_rejected() {
         "`Agile` must be `true` or `false`"
     );
     assert_eq!(
+        error(quote!(IFoo, Composable = yes), item.clone()),
+        "`Composable` must be `true` or `false`"
+    );
+    assert_eq!(
+        error(
+            quote!(IFoo, Compose = true, Composable = true),
+            item.clone()
+        ),
+        "`Compose` and `Composable` cannot be combined"
+    );
+    assert_eq!(
         error(quote!(IFoo, Unknown = true), item),
         "Unrecognized key-value pair"
     );

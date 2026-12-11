@@ -154,6 +154,7 @@ fn implement_core(
         trust_level: attributes.trust_level,
         agile: attributes.agile,
         compose: attributes.compose,
+        composable: attributes.composable,
         impl_ident: quote::format_ident!("{}_Impl", &original_type.ident),
         constraints: {
             let ident = &original_type.ident;
@@ -221,6 +222,9 @@ struct ImplementInputs {
     /// Determines whether the object can aggregate a composable WinRT class.
     compose: bool,
 
+    /// Determines whether the object is a composable WinRT class that can be aggregated.
+    composable: bool,
+
     /// The identifier of the `Foo_Impl` type.
     impl_ident: syn::Ident,
 
@@ -277,6 +281,7 @@ struct ImplementAttributes {
     pub trust_level: usize,
     pub agile: bool,
     pub compose: bool,
+    pub composable: bool,
 }
 
 impl syn::parse::Parse for ImplementAttributes {
@@ -288,6 +293,13 @@ impl syn::parse::Parse for ImplementAttributes {
 
         while !cursor.is_empty() {
             input.parse_implement(cursor)?;
+        }
+
+        if input.compose && input.composable {
+            return Err(syn::parse::Error::new(
+                proc_macro2::Span::call_site(),
+                "`Compose` and `Composable` cannot be combined",
+            ));
         }
 
         Ok(input)
@@ -331,6 +343,7 @@ impl ImplementAttributes {
             UseTree2::TrustLevel(input) => self.trust_level = *input,
             UseTree2::Agile(agile) => self.agile = *agile,
             UseTree2::Compose(compose) => self.compose = *compose,
+            UseTree2::Composable(composable) => self.composable = *composable,
         }
 
         Ok(())
@@ -344,6 +357,7 @@ enum UseTree2 {
     TrustLevel(usize),
     Agile(bool),
     Compose(bool),
+    Composable(bool),
 }
 
 impl UseTree2 {
@@ -448,6 +462,18 @@ impl syn::parse::Parse for UseTree2 {
                         _ => Err(syn::parse::Error::new(
                             span,
                             "`Compose` must be `true` or `false`",
+                        )),
+                    }
+                } else if ident == "Composable" {
+                    input.parse::<syn::Token![=]>()?;
+                    let span = input.span();
+                    let value = input.call(syn::Ident::parse_any)?;
+                    match value.to_string().as_str() {
+                        "true" => Ok(Self::Composable(true)),
+                        "false" => Ok(Self::Composable(false)),
+                        _ => Err(syn::parse::Error::new(
+                            span,
+                            "`Composable` must be `true` or `false`",
                         )),
                     }
                 } else {

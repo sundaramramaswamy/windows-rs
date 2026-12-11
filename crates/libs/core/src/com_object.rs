@@ -1,4 +1,6 @@
-use crate::{IInspectable, IUnknown, IUnknownImpl, Interface, InterfaceRef, imp};
+use crate::{
+    ComposableImpl, IInspectable, IUnknown, IUnknownImpl, Interface, InterfaceRef, OutRef, Ref, imp,
+};
 use core::any::Any;
 use core::borrow::Borrow;
 use core::ops::Deref;
@@ -228,6 +230,48 @@ impl<T: ComObjectInner> ComObject<T> {
         T::Outer: Any + 'static + IUnknownImpl<Impl = T>,
     {
         interface.cast_object()
+    }
+}
+
+impl<T: ComObjectInner> ComObject<T>
+where
+    T::Outer: ComposableImpl,
+{
+    /// Implements a composable WinRT factory method, letting a derived class aggregate `value`.
+    ///
+    /// `T` must use `#[implement(Class, ..., Composable = true)]`, where `Class` is the composable
+    /// runtime class, followed by its overridable and protected interfaces.
+    ///
+    /// Writes the inner non-delegating `IInspectable` to `inner`. If `outer` is not null, the
+    /// object delegates `IUnknown` and `IInspectable` to it, and the returned interface holds a
+    /// reference to `outer`, as the WinRT composition contract requires. Otherwise, the object
+    /// is not aggregated and the caller releases `inner`.
+    ///
+    /// # Safety
+    ///
+    /// If `outer` is not null, it must own the reference written to `inner`, release it only when
+    /// it is destroyed, and not share it. The WinRT composition contract obliges a composable
+    /// factory's caller to do this.
+    pub unsafe fn aggregate<I: Interface>(
+        value: T,
+        outer: Ref<'_, IInspectable>,
+        inner: OutRef<'_, IInspectable>,
+    ) -> crate::Result<I>
+    where
+        T::Outer: ComObjectInterface<I>,
+    {
+        // The object's own reference moves to `inner`.
+        let object = core::mem::ManuallyDrop::new(Self::new(value));
+
+        if let Some(outer) = outer.as_ref() {
+            unsafe { object.set_outer(outer) };
+        }
+
+        let non_delegating = unsafe { IInspectable::from_raw(object.as_non_delegating().as_raw()) };
+
+        // If this fails, it frees the object, which nothing else refers to yet.
+        inner.write(Some(non_delegating))?;
+        Ok(object.to_interface())
     }
 }
 

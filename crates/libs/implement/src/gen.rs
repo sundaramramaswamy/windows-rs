@@ -26,6 +26,10 @@ pub(crate) fn gen_all(inputs: &ImplementInputs) -> Vec<syn::Item> {
         items.push(gen_impl_compose(inputs));
     }
 
+    if inputs.composable {
+        items.push(gen_impl_composable(inputs));
+    }
+
     items.extend(gen_impl_from(inputs));
     items.extend(gen_impl_com_object_interfaces(inputs));
 
@@ -49,16 +53,24 @@ fn supports_dynamic_cast(inputs: &ImplementInputs) -> bool {
     inputs.original_type.generics.lifetimes().next().is_none()
 }
 
+/// The number of interfaces: the interface chains (or `IInspectable`), then the Rust object,
+/// then a composable object's inner non-delegating `IInspectable`.
+fn interface_count(inputs: &ImplementInputs) -> usize {
+    inputs.interface_chains.len().max(1)
+        + usize::from(supports_dynamic_cast(inputs))
+        + usize::from(inputs.composable)
+}
+
 /// The `ComCell` type wrapped by `Foo_Impl`.
 fn cell_type(inputs: &ImplementInputs) -> proc_macro2::TokenStream {
     let original_ident = &inputs.original_ident;
     let generics_idents = &inputs.generics_idents;
-    let count = proc_macro2::Literal::usize_unsuffixed(
-        inputs.interface_chains.len().max(1) + usize::from(supports_dynamic_cast(inputs)),
-    );
+    let count = proc_macro2::Literal::usize_unsuffixed(interface_count(inputs));
 
     let base = if inputs.compose {
         quote! { ::windows_core::ComposeBase }
+    } else if inputs.composable {
+        quote! { ::windows_core::ComposeOuter }
     } else {
         quote! { () }
     };
@@ -173,6 +185,17 @@ fn gen_impl_impl(inputs: &ImplementInputs) -> syn::Item {
         });
     }
 
+    if inputs.composable {
+        let offset = 1 - interface_count(inputs) as isize;
+        output.items.push(parse_quote! {
+            const VTABLE_NON_DELEGATING: ::windows_core::IInspectable_Vtbl =
+                ::windows_core::IInspectable_Vtbl::non_delegating::<
+                    #impl_ident::#generics_idents,
+                    #offset,
+                >();
+        });
+    }
+
     syn::Item::Impl(output)
 }
 
@@ -186,6 +209,13 @@ fn gen_iunknown_impl(inputs: &ImplementInputs) -> syn::Item {
     let identity_type = identity_type(inputs);
 
     let trust_level = proc_macro2::Literal::usize_unsuffixed(inputs.trust_level);
+
+    // An aggregated object's reference count belongs to the outer object.
+    let add_ref = if inputs.composable {
+        quote! { self.__com.add_ref() }
+    } else {
+        quote! { self.__com.count().add_ref() }
+    };
 
     let mut output: syn::ItemImpl = parse_quote! {
         impl #generics ::windows_core::IUnknownImpl for #impl_ident::#generics_idents where #constraints {
@@ -209,21 +239,7 @@ fn gen_iunknown_impl(inputs: &ImplementInputs) -> syn::Item {
 
             #[inline(always)]
             fn AddRef(&self) -> u32 {
-                self.__com.count().add_ref()
-            }
-
-            #[inline(always)]
-            unsafe fn Release(self_: *mut Self) -> u32 {
-                let remaining = (*self_).__com.count().release();
-                if remaining == 0 {
-                    _ = ::windows_core::imp::object_from_raw(self_);
-                }
-                remaining
-            }
-
-            #[inline(always)]
-            fn is_reference_count_one(&self) -> bool {
-                self.__com.count().is_one()
+                #add_ref
             }
 
             unsafe fn GetTrustLevel(&self, value: *mut i32) -> ::windows_core::HRESULT {
@@ -235,7 +251,7 @@ fn gen_iunknown_impl(inputs: &ImplementInputs) -> syn::Item {
             }
 
             fn to_object(&self) -> ::windows_core::ComObject<Self::Impl> {
-                self.__com.count().add_ref();
+                #add_ref;
                 unsafe {
                     ::windows_core::ComObject::from_raw(::core::ptr::NonNull::from(self))
                 }
@@ -243,10 +259,91 @@ fn gen_iunknown_impl(inputs: &ImplementInputs) -> syn::Item {
         }
     };
 
-    let query_interface_fn = gen_query_interface(inputs);
-    output.items.push(syn::ImplItem::Fn(query_interface_fn));
+    if inputs.composable {
+        output.items.push(parse_quote! {
+            const COMPOSABLE: bool = true;
+        });
+
+        output.items.push(parse_quote! {
+            #[inline(always)]
+            fn outer(&self) -> ::core::option::Option<::windows_core::InterfaceRef<'_, ::windows_core::IInspectable>> {
+                self.__com.outer()
+            }
+        });
+
+        output.items.push(parse_quote! {
+            unsafe fn QueryInterface(
+                &self,
+                iid: *const ::windows_core::GUID,
+                interface: *mut *mut ::core::ffi::c_void,
+            ) -> ::windows_core::HRESULT {
+                unsafe {
+                    match self.__com.query_outer(iid, interface) {
+                        ::core::option::Option::Some(result) => result,
+                        ::core::option::Option::None => {
+                            ::windows_core::ComposableImpl::NonDelegatingQueryInterface(self, iid, interface)
+                        }
+                    }
+                }
+            }
+        });
+
+        output.items.push(parse_quote! {
+            #[inline(always)]
+            unsafe fn Release(self_: *mut Self) -> u32 {
+                unsafe {
+                    match ::windows_core::imp::ComCell::release_outer(&raw mut (*self_).__com) {
+                        ::core::option::Option::Some(remaining) => remaining,
+                        ::core::option::Option::None => {
+                            <Self as ::windows_core::ComposableImpl>::NonDelegatingRelease(self_)
+                        }
+                    }
+                }
+            }
+        });
+
+        // The outer object may hold other references to an aggregated object.
+        output.items.push(parse_quote! {
+            #[inline(always)]
+            fn is_reference_count_one(&self) -> bool {
+                self.__com.outer().is_none() && self.__com.count().is_one()
+            }
+        });
+    } else {
+        output.items.push(syn::ImplItem::Fn(gen_query_interface(
+            inputs,
+            "QueryInterface",
+            "query_interface",
+        )));
+
+        let release = gen_release();
+        output.items.push(parse_quote! {
+            #[inline(always)]
+            unsafe fn Release(self_: *mut Self) -> u32 {
+                #release
+            }
+        });
+
+        output.items.push(parse_quote! {
+            #[inline(always)]
+            fn is_reference_count_one(&self) -> bool {
+                self.__com.count().is_one()
+            }
+        });
+    }
 
     syn::Item::Impl(output)
+}
+
+/// Generates the body of `Release`, which frees the object when the count reaches zero.
+fn gen_release() -> proc_macro2::TokenStream {
+    quote! {
+        let remaining = (*self_).__com.count().release();
+        if remaining == 0 {
+            _ = ::windows_core::imp::object_from_raw(self_);
+        }
+        remaining
+    }
 }
 
 /// Generates the implementation of `ComObjectInner`.
@@ -306,8 +403,54 @@ fn gen_impl_compose(inputs: &ImplementInputs) -> syn::Item {
     }
 }
 
-/// Generates the `query_interface` method.
-fn gen_query_interface(inputs: &ImplementInputs) -> syn::ImplItemFn {
+/// Generates `ComposableImpl`, letting a derived class aggregate `Foo` as its composable base.
+///
+/// The inner non-delegating `IInspectable` is the last interface.
+fn gen_impl_composable(inputs: &ImplementInputs) -> syn::Item {
+    let impl_ident = &inputs.impl_ident;
+    let generics = &inputs.generics;
+    let generics_idents = &inputs.generics_idents;
+    let constraints = &inputs.constraints;
+    let non_delegating = proc_macro2::Literal::usize_unsuffixed(interface_count(inputs) - 1);
+    let release = gen_release();
+
+    let mut output: syn::ItemImpl = parse_quote! {
+        impl #generics ::windows_core::ComposableImpl for #impl_ident::#generics_idents where #constraints {
+            #[inline(always)]
+            fn NonDelegatingAddRef(&self) -> u32 {
+                self.__com.count().add_ref()
+            }
+
+            #[inline(always)]
+            unsafe fn NonDelegatingRelease(self_: *mut Self) -> u32 {
+                #release
+            }
+
+            #[inline(always)]
+            unsafe fn as_non_delegating(&self) -> ::windows_core::InterfaceRef<'_, ::windows_core::IInspectable> {
+                unsafe { self.__com.interface_ref(#non_delegating) }
+            }
+
+            #[inline(always)]
+            unsafe fn set_outer(&self, outer: &::windows_core::IInspectable) {
+                unsafe { self.__com.set_outer(outer) }
+            }
+        }
+    };
+
+    output.items.push(syn::ImplItem::Fn(gen_query_interface(
+        inputs,
+        "NonDelegatingQueryInterface",
+        "query_non_delegating",
+    )));
+
+    syn::Item::Impl(output)
+}
+
+/// Generates a `QueryInterface` method named `name` that calls the `ComCell` method `query`.
+fn gen_query_interface(inputs: &ImplementInputs, name: &str, query: &str) -> syn::ImplItemFn {
+    let name = quote::format_ident!("{name}");
+    let query = quote::format_ident!("{query}");
     let iid = quote! { iid };
     let queries = inputs
         .interface_chains
@@ -349,13 +492,13 @@ fn gen_query_interface(inputs: &ImplementInputs) -> syn::ImplItemFn {
     };
 
     parse_quote! {
-        unsafe fn QueryInterface(
+        unsafe fn #name(
             &self,
             iid: *const ::windows_core::GUID,
             interface: *mut *mut ::core::ffi::c_void,
         ) -> ::windows_core::HRESULT {
             unsafe {
-                self.__com.query_interface::<<Self as ::windows_core::IUnknownImpl>::Identity>(
+                self.__com.#query::<<Self as ::windows_core::IUnknownImpl>::Identity>(
                     iid,
                     interface,
                     #agile,
@@ -397,8 +540,16 @@ fn gen_into_outer(inputs: &ImplementInputs) -> syn::ImplItem {
         });
     }
 
+    if inputs.composable {
+        vtables.push(quote! {
+            ::windows_core::imp::Vtable::new(&#impl_ident::#generics_idents::VTABLE_NON_DELEGATING)
+        });
+    }
+
     let base = if inputs.compose {
         quote! { ::windows_core::ComposeBase::new() }
+    } else if inputs.composable {
+        quote! { ::windows_core::ComposeOuter::new() }
     } else {
         quote! { () }
     };
