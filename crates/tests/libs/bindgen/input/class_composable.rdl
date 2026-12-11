@@ -1,0 +1,34 @@
+//! --filter Test --implement --full
+#[winrt]
+mod Windows {
+    mod Foundation {
+        mod Metadata {
+            #[repr(i32)]
+            enum CompositionType {
+                Protected = 1,
+                Public = 2,
+            }
+            attribute ComposableAttribute {
+                fn(#[in] factory_type: Type, #[in] composition_type: CompositionType, #[in] version: u32);
+            }
+            attribute ExclusiveToAttribute {
+                fn(#[in] r#type: Type);
+            }
+        }
+    }
+}
+#[winrt]
+mod Test {
+    #[unsealed]
+    #[Windows::Foundation::Metadata::Composable(IBaseFactory, Public, 1)]
+    class Base {
+        IBase,
+    }
+    #[guid(auto)]
+    interface IBase {}
+    #[Windows::Foundation::Metadata::ExclusiveTo(Base)]
+    #[guid(auto)]
+    interface IBaseFactory {
+        fn CreateInstance(&self, #[in] outer: Object, #[out] inner: &mut Object) -> Base;
+    }
+}

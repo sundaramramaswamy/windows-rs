@@ -112,10 +112,10 @@ pub fn write_impl_field_methods<M: MethodItem>(
         .collect()
 }
 
-// Shared `_Impl` trait method emitter.
+// Shared `_Impl` trait method emitter; callers declare each named method.
 pub fn write_impl_trait_methods<M: MethodItem>(
     methods: &[MethodOrName<M>],
-    mut signature: impl FnMut(&M) -> TokenStream,
+    mut declare: impl FnMut(&M, &TokenStream) -> TokenStream,
 ) -> Vec<TokenStream> {
     let mut names = MethodNames::new();
     methods
@@ -123,8 +123,7 @@ pub fn write_impl_trait_methods<M: MethodItem>(
         .map(|method| match method {
             MethodOrName::Method(method) => {
                 let name = names.add(method.def());
-                let sig = signature(method);
-                quote! { fn #name #sig; }
+                declare(method, &name)
             }
             _ => quote! {},
         })
@@ -527,8 +526,17 @@ impl Interface {
                 _ => quote! {},
             }).collect();
 
-                    let trait_methods = write_impl_trait_methods(&methods, |method| {
-                        method.write_impl_signature(config, true, true)
+                    let composable_factory = self.is_composable_factory(config.reader);
+
+                    let trait_methods = write_impl_trait_methods(&methods, |method, name| {
+                        let sig = method.write_impl_signature(config, true, true);
+
+                        if composable_factory {
+                            let safety = method.write_composable_safety();
+                            quote! { #safety unsafe fn #name #sig; }
+                        } else {
+                            quote! { fn #name #sig; }
+                        }
                     });
 
                     let requires = if required_interfaces.is_empty() {
@@ -668,6 +676,23 @@ impl Interface {
 
     // Factory interfaces are reached through their class in minimal mode.
     pub fn is_factory(&self, reader: &Reader) -> bool {
+        self.is_named_by_class(
+            reader,
+            &[
+                "StaticAttribute",
+                "ActivatableAttribute",
+                "ComposableAttribute",
+            ],
+        )
+    }
+
+    // A composable factory's caller must let the outer object own the inner object.
+    pub fn is_composable_factory(&self, reader: &Reader) -> bool {
+        self.is_named_by_class(reader, &["ComposableAttribute"])
+    }
+
+    // Whether one of the `attributes` on this interface's exclusive class names this interface.
+    fn is_named_by_class(&self, reader: &Reader, attributes: &[&str]) -> bool {
         let Some(attribute) = self.def.find_attribute("ExclusiveToAttribute") else {
             return false;
         };
@@ -686,18 +711,15 @@ impl Interface {
         let our_name = self.def.name();
 
         for attribute in class.def.attributes() {
-            match attribute.name() {
-                "StaticAttribute" | "ActivatableAttribute" | "ComposableAttribute" => {
-                    for (_, arg) in attribute.value() {
-                        if let Value::TypeName(tn) = arg
-                            && tn.namespace.as_str() == our_namespace
-                            && tn.name.as_str() == our_name
-                        {
-                            return true;
-                        }
+            if attributes.contains(&attribute.name()) {
+                for (_, arg) in attribute.value() {
+                    if let Value::TypeName(tn) = arg
+                        && tn.namespace.as_str() == our_namespace
+                        && tn.name.as_str() == our_name
+                    {
+                        return true;
                     }
                 }
-                _ => {}
             }
         }
 

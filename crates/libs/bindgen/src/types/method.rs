@@ -212,6 +212,25 @@ impl Method {
         quote! { (#(#params),*) }
     }
 
+    /// Documents the WinRT composition contract that a composable factory's caller upholds.
+    pub fn write_composable_safety(&self) -> TokenStream {
+        let [.., outer, inner] = self.signature.params.as_slice() else {
+            return quote! {};
+        };
+        let contract = format!(
+            " If `{}` is not null, it must own the reference written to `{}`,",
+            to_ident(outer.name()),
+            to_ident(inner.name()),
+        );
+
+        quote! {
+            #[doc = " # Safety"]
+            #[doc = ""]
+            #[doc = #contract]
+            #[doc = " release it only when it is destroyed, and not share it."]
+        }
+    }
+
     fn write_impl_params(&self, config: &Config, named_params: bool) -> Vec<TokenStream> {
         self.signature
             .params
