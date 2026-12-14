@@ -143,10 +143,10 @@ impl IInspectable_Vtbl {
                     return imp::E_POINTER;
                 }
                 let this = &*owner::<T, OFFSET>(this);
-                if T::COMPOSABLE
-                    && let Some(outer) = this.controlling_outer()
-                {
-                    return (outer.vtable().GetTrustLevel)(outer.as_raw(), value);
+                if T::COMPOSABLE {
+                    if let Some(outer) = this.controlling_outer() {
+                        return (outer.vtable().GetTrustLevel)(outer.as_raw(), value);
+                    }
                 }
                 this.GetTrustLevel(value)
             }
