@@ -86,6 +86,10 @@ impl<const N: usize, B, T> ComCell<N, B, T> {
         unsafe { &(*self.0.get()).count }
     }
 
+    pub(crate) fn base(&self) -> &B {
+        unsafe { &(*self.0.get()).base }
+    }
+
     /// Returns interface `index` without adding a reference.
     #[inline(always)]
     pub fn interface(&self, index: usize) -> *mut c_void {

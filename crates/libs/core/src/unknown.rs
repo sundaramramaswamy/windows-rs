@@ -72,6 +72,22 @@ pub trait IUnknownImpl: Send + Sync {
     /// `IInspectable` if there are none. Its runtime name is the object's runtime class name.
     type Identity: Interface + RuntimeName;
 
+    #[doc(hidden)]
+    const COMPOSABLE: bool = false;
+
+    #[doc(hidden)]
+    const COMPOSABLE_IIDS: &'static [GUID] = &[];
+
+    #[doc(hidden)]
+    fn controlling_outer(&self) -> Option<&IInspectable> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn composable_class_name(&self) -> &'static str {
+        Self::Identity::NAME
+    }
+
     /// Returns the contained object.
     fn get_impl(&self) -> &Self::Impl;
 
@@ -136,7 +152,10 @@ pub trait IUnknownImpl: Send + Sync {
     /// or a `&<Foo>_Impl` that points within a `ComObject`, this is safe.
     fn to_object(&self) -> ComObject<Self::Impl>
     where
-        Self::Impl: ComObjectInner<Outer = Self>;
+        Self::Impl: ComObjectInner<Outer = Self>,
+    {
+        unreachable!("only implementations backed by ComObject support to_object")
+    }
 }
 
 impl IUnknown_Vtbl {

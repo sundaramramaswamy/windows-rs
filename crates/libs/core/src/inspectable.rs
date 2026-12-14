@@ -58,21 +58,59 @@ impl RuntimeType for IInspectable {
 
 impl RuntimeName for IInspectable {}
 
+pub(crate) unsafe extern "system" fn empty_iids(
+    _: *mut c_void,
+    count: *mut u32,
+    values: *mut *mut GUID,
+) -> HRESULT {
+    unsafe {
+        if count.is_null() || values.is_null() {
+            return imp::E_POINTER;
+        }
+        *count = 0;
+        *values = null_mut();
+        HRESULT(0)
+    }
+}
+
+pub(crate) unsafe fn write_runtime_name(name: &str, value: *mut *mut c_void) -> HRESULT {
+    unsafe {
+        if value.is_null() {
+            return imp::E_POINTER;
+        }
+        *value = core::mem::transmute::<HSTRING, *mut c_void>(name.into());
+        HRESULT(0)
+    }
+}
+
+pub(crate) unsafe fn write_iids(iids: &[GUID], count: *mut u32, values: *mut *mut GUID) -> HRESULT {
+    unsafe {
+        let status = empty_iids(null_mut(), count, values);
+        #[cfg(windows)]
+        if status.is_ok() && !iids.is_empty() {
+            (*values, *count) = Array::<GUID>::from_slice(iids).into_abi();
+        }
+        #[cfg(not(windows))]
+        let _ = iids;
+        status
+    }
+}
+
 impl IInspectable_Vtbl {
     pub const fn new<Identity: IUnknownImpl, const OFFSET: isize>() -> Self {
-        unsafe extern "system" fn GetIids(
-            _: *mut c_void,
+        unsafe fn owner<T, const OFFSET: isize>(this: *mut c_void) -> *mut T {
+            unsafe { this.cast::<*mut c_void>().offset(OFFSET).cast() }
+        }
+        unsafe extern "system" fn GetIids<T: IUnknownImpl, const OFFSET: isize>(
+            this: *mut c_void,
             count: *mut u32,
             values: *mut *mut GUID,
         ) -> HRESULT {
             unsafe {
-                if count.is_null() || values.is_null() {
-                    return imp::E_POINTER;
+                if let Some(outer) = (*owner::<T, OFFSET>(this)).controlling_outer() {
+                    return (outer.vtable().GetIids)(outer.as_raw(), count, values);
                 }
-                // Interface IDs are type-specific, so this does not need an instance pointer.
-                *count = 0;
-                *values = null_mut();
-                HRESULT(0)
+                write_iids(T::COMPOSABLE_IIDS, count, values)
             }
         }
         unsafe extern "system" fn GetRuntimeClassName<T: RuntimeName>(
@@ -80,15 +118,20 @@ impl IInspectable_Vtbl {
             value: *mut *mut c_void,
         ) -> HRESULT {
             unsafe {
-                if value.is_null() {
-                    return imp::E_POINTER;
-                }
-
                 let name = T::RUNTIME_CLASS_NAME;
-                let name_str = core::str::from_utf8_unchecked(name.as_slice());
-                *value = core::mem::transmute::<HSTRING, *mut c_void>(name_str.into());
-
-                HRESULT(0)
+                write_runtime_name(core::str::from_utf8_unchecked(name.as_slice()), value)
+            }
+        }
+        unsafe extern "system" fn GetComposableClassName<T: IUnknownImpl, const OFFSET: isize>(
+            this: *mut c_void,
+            value: *mut *mut c_void,
+        ) -> HRESULT {
+            unsafe {
+                let this = &*owner::<T, OFFSET>(this);
+                if let Some(outer) = this.controlling_outer() {
+                    return (outer.vtable().GetRuntimeClassName)(outer.as_raw(), value);
+                }
+                write_runtime_name(this.composable_class_name(), value)
             }
         }
         unsafe extern "system" fn GetTrustLevel<T: IUnknownImpl, const OFFSET: isize>(
@@ -99,14 +142,27 @@ impl IInspectable_Vtbl {
                 if value.is_null() {
                     return imp::E_POINTER;
                 }
-                let this = (this as *mut *mut c_void).offset(OFFSET) as *mut T;
-                (*this).GetTrustLevel(value)
+                let this = &*owner::<T, OFFSET>(this);
+                if T::COMPOSABLE
+                    && let Some(outer) = this.controlling_outer()
+                {
+                    return (outer.vtable().GetTrustLevel)(outer.as_raw(), value);
+                }
+                this.GetTrustLevel(value)
             }
         }
         Self {
             base: IUnknown_Vtbl::new::<Identity, OFFSET>(),
-            GetIids,
-            GetRuntimeClassName: GetRuntimeClassName::<Identity::Identity>,
+            GetIids: if Identity::COMPOSABLE {
+                GetIids::<Identity, OFFSET>
+            } else {
+                empty_iids
+            },
+            GetRuntimeClassName: if Identity::COMPOSABLE {
+                GetComposableClassName::<Identity, OFFSET>
+            } else {
+                GetRuntimeClassName::<Identity::Identity>
+            },
             GetTrustLevel: GetTrustLevel::<Identity, OFFSET>,
         }
     }

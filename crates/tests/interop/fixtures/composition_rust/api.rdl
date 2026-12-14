@@ -1,0 +1,46 @@
+use Windows::Foundation::Metadata::*;
+
+#[winrt]
+mod CompositionRust {
+    #[unsealed]
+    #[Composable(IBaseFactory, Public, 1)]
+    #[Static(IBaseStatics, 1)]
+    class Base {
+        IBase,
+        #[Overridable]
+        IBaseOverrides,
+        #[Protected]
+        IBaseProtected,
+    }
+
+    #[ExclusiveTo(Base)]
+    #[guid(auto)]
+    interface IBase {
+        fn Describe(&self) -> i32;
+    }
+
+    #[ExclusiveTo(Base)]
+    #[guid(auto)]
+    interface IBaseOverrides {
+        fn Value(&self) -> i32;
+    }
+
+    #[ExclusiveTo(Base)]
+    #[guid(auto)]
+    interface IBaseProtected {
+        fn Doubled(&self) -> i32;
+    }
+
+    #[ExclusiveTo(Base)]
+    #[guid(auto)]
+    interface IBaseFactory {
+        fn WithValue(&self, #[in] value: i32, #[in] outer: Object, #[out] inner: &mut Object) -> Base;
+    }
+
+    #[ExclusiveTo(Base)]
+    #[guid(auto)]
+    interface IBaseStatics {
+        #[get]
+        Instances: i32;
+    }
+}

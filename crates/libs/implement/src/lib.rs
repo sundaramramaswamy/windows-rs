@@ -37,6 +37,13 @@ mod tests;
 /// calls may overlap, and another thread may release the final reference. `Agile = false` does
 /// not enforce thread affinity in the MTA.
 ///
+/// `Composable = true` implements a WinRT base class. The first interface must be the class's
+/// default WinRT interface. Use the generated unsafe `into_composable` method in the composable
+/// factory, and `as_base` to borrow the default interface in an implementation method. The
+/// factory's controlling outer owns the non-delegating inner; the base does not own the outer.
+/// These objects do not support `ComObject`, Rust downcasts, or automatic weak references or
+/// agility on the base itself. `Composable = true` and `Compose = true` cannot be combined.
+///
 /// A `Send` field that is not `Sync` cannot be published, even with agility disabled:
 ///
 /// ```compile_fail,E0277
@@ -147,6 +154,13 @@ fn implement_core(
         return syn::Error::new_spanned(union.union_token, "expected a struct or enum")
             .into_compile_error();
     }
+    if attributes.composable && (attributes.compose || attributes.implement.is_empty()) {
+        return syn::Error::new_spanned(
+            original_type.ident,
+            "`Composable = true` requires a default interface and cannot be combined with `Compose = true`",
+        )
+        .into_compile_error();
+    }
 
     let inputs = ImplementInputs {
         original_ident: original_type.ident.clone(),
@@ -154,6 +168,7 @@ fn implement_core(
         trust_level: attributes.trust_level,
         agile: attributes.agile,
         compose: attributes.compose,
+        composable: attributes.composable,
         impl_ident: quote::format_ident!("{}_Impl", &original_type.ident),
         constraints: {
             let ident = &original_type.ident;
@@ -221,6 +236,9 @@ struct ImplementInputs {
     /// Determines whether the object can aggregate a composable WinRT class.
     compose: bool,
 
+    /// Determines whether the object implements a composable WinRT base class.
+    composable: bool,
+
     /// The identifier of the `Foo_Impl` type.
     impl_ident: syn::Ident,
 
@@ -277,6 +295,7 @@ struct ImplementAttributes {
     pub trust_level: usize,
     pub agile: bool,
     pub compose: bool,
+    pub composable: bool,
 }
 
 impl syn::parse::Parse for ImplementAttributes {
@@ -331,6 +350,7 @@ impl ImplementAttributes {
             UseTree2::TrustLevel(input) => self.trust_level = *input,
             UseTree2::Agile(agile) => self.agile = *agile,
             UseTree2::Compose(compose) => self.compose = *compose,
+            UseTree2::Composable(composable) => self.composable = *composable,
         }
 
         Ok(())
@@ -344,6 +364,7 @@ enum UseTree2 {
     TrustLevel(usize),
     Agile(bool),
     Compose(bool),
+    Composable(bool),
 }
 
 impl UseTree2 {
@@ -438,17 +459,21 @@ impl syn::parse::Parse for UseTree2 {
                             "`Agile` must be `true` or `false`",
                         )),
                     }
-                } else if ident == "Compose" {
+                } else if ident == "Compose" || ident == "Composable" {
                     input.parse::<syn::Token![=]>()?;
-                    let span = input.span();
-                    let value = input.call(syn::Ident::parse_any)?;
-                    match value.to_string().as_str() {
-                        "true" => Ok(Self::Compose(true)),
-                        "false" => Ok(Self::Compose(false)),
-                        _ => Err(syn::parse::Error::new(
-                            span,
-                            "`Compose` must be `true` or `false`",
-                        )),
+                    let value = input
+                        .parse::<syn::LitBool>()
+                        .map_err(|error| {
+                            syn::Error::new(
+                                error.span(),
+                                format!("`{ident}` must be `true` or `false`"),
+                            )
+                        })?
+                        .value;
+                    if ident == "Compose" {
+                        Ok(Self::Compose(value))
+                    } else {
+                        Ok(Self::Composable(value))
                     }
                 } else {
                     Err(syn::parse::Error::new(

@@ -52,3 +52,10 @@ provide an explicit teardown path.
 Follow the generated trait signatures, returning `Result` or HRESULT errors as required.
 Panics are not COM errors and must not escape an FFI callback. Raw pointers and out parameters
 still require the interface's safety and ownership rules.
+
+## WinRT composition
+
+Use `#[implement(..., Composable = true)]` for a WinRT base class and `Compose = true` for a Rust
+class that derives from a WinRT base. The base is created through its unsafe composable factory,
+not through `ComObject`. See the [interop fixture](../../tests/interop/fixtures/composition_rust)
+for a Rust base with Rust and C++/WinRT derivatives.

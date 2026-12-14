@@ -46,3 +46,16 @@ fn invalid_key_values_are_rejected() {
         "Unrecognized key-value pair"
     );
 }
+
+#[test]
+fn composable_requires_a_default_interface_and_cannot_also_compose() {
+    let item = quote!(
+        struct Foo;
+    );
+    let message = "`Composable = true` requires a default interface and cannot be combined with `Compose = true`";
+    assert_eq!(error(quote!(Composable = true), item.clone()), message);
+    assert_eq!(
+        error(quote!(IFoo, Compose = true, Composable = true), item),
+        message
+    );
+}

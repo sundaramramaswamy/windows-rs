@@ -20,6 +20,12 @@ pub(crate) fn gen_all(inputs: &ImplementInputs) -> Vec<syn::Item> {
     items.push(gen_impl_deref(inputs));
     items.push(gen_impl_impl(inputs));
     items.push(gen_iunknown_impl(inputs));
+
+    if inputs.composable {
+        items.push(gen_impl_composable(inputs));
+        return items;
+    }
+
     items.push(gen_impl_com_object_inner(inputs));
 
     if inputs.compose {
@@ -46,18 +52,30 @@ fn identity_type(inputs: &ImplementInputs) -> proc_macro2::TokenStream {
 }
 
 fn supports_dynamic_cast(inputs: &ImplementInputs) -> bool {
-    inputs.original_type.generics.lifetimes().next().is_none()
+    !inputs.composable && inputs.original_type.generics.lifetimes().next().is_none()
+}
+
+fn vtable_count(inputs: &ImplementInputs) -> usize {
+    inputs.interface_chains.len().max(1)
+        + usize::from(inputs.composable || supports_dynamic_cast(inputs))
+}
+
+fn composable_type(inputs: &ImplementInputs) -> proc_macro2::TokenStream {
+    let impl_ident = &inputs.impl_ident;
+    let generics_idents = &inputs.generics_idents;
+    let count = vtable_count(inputs);
+    quote! { ::windows_core::imp::ComposableObject<#impl_ident::#generics_idents, #count> }
 }
 
 /// The `ComCell` type wrapped by `Foo_Impl`.
 fn cell_type(inputs: &ImplementInputs) -> proc_macro2::TokenStream {
     let original_ident = &inputs.original_ident;
     let generics_idents = &inputs.generics_idents;
-    let count = proc_macro2::Literal::usize_unsuffixed(
-        inputs.interface_chains.len().max(1) + usize::from(supports_dynamic_cast(inputs)),
-    );
+    let count = vtable_count(inputs);
 
-    let base = if inputs.compose {
+    let base = if inputs.composable {
+        quote! { ::windows_core::imp::ComposableBase }
+    } else if inputs.compose {
         quote! { ::windows_core::ComposeBase }
     } else {
         quote! { () }
@@ -78,6 +96,11 @@ fn gen_original_impl(inputs: &ImplementInputs) -> syn::Item {
     let mut output: syn::ItemImpl = parse_quote! {
         impl #generics #original_ident::#generics_idents where #constraints {}
     };
+
+    if inputs.composable {
+        output.items.push(gen_into_composable(inputs));
+        return syn::Item::Impl(output);
+    }
 
     output.items.push(gen_into_outer(inputs));
 
@@ -173,6 +196,16 @@ fn gen_impl_impl(inputs: &ImplementInputs) -> syn::Item {
         });
     }
 
+    if inputs.composable {
+        let identity_type = identity_type(inputs);
+        output.items.push(parse_quote! {
+            /// Borrows the base's default interface, which still delegates to the outer.
+            fn as_base(&self) -> ::windows_core::InterfaceRef<'_, #identity_type> {
+                unsafe { self.__com.interface_ref(0) }
+            }
+        });
+    }
+
     syn::Item::Impl(output)
 }
 
@@ -186,6 +219,24 @@ fn gen_iunknown_impl(inputs: &ImplementInputs) -> syn::Item {
     let identity_type = identity_type(inputs);
 
     let trust_level = proc_macro2::Literal::usize_unsuffixed(inputs.trust_level);
+    let (add_ref, release) = if inputs.composable {
+        let composable = composable_type(inputs);
+        (
+            quote! { <#composable>::add_ref(self) },
+            quote! { unsafe { <#composable>::release(self_) } },
+        )
+    } else {
+        (
+            quote! { self.__com.count().add_ref() },
+            quote! {
+                let remaining = (*self_).__com.count().release();
+                if remaining == 0 {
+                    _ = ::windows_core::imp::object_from_raw(self_);
+                }
+                remaining
+            },
+        )
+    };
 
     let mut output: syn::ItemImpl = parse_quote! {
         impl #generics ::windows_core::IUnknownImpl for #impl_ident::#generics_idents where #constraints {
@@ -209,16 +260,12 @@ fn gen_iunknown_impl(inputs: &ImplementInputs) -> syn::Item {
 
             #[inline(always)]
             fn AddRef(&self) -> u32 {
-                self.__com.count().add_ref()
+                #add_ref
             }
 
             #[inline(always)]
             unsafe fn Release(self_: *mut Self) -> u32 {
-                let remaining = (*self_).__com.count().release();
-                if remaining == 0 {
-                    _ = ::windows_core::imp::object_from_raw(self_);
-                }
-                remaining
+                #release
             }
 
             #[inline(always)]
@@ -234,14 +281,42 @@ fn gen_iunknown_impl(inputs: &ImplementInputs) -> syn::Item {
                 ::windows_core::HRESULT(0)
             }
 
+        }
+    };
+
+    if inputs.composable {
+        let composable = composable_type(inputs);
+        let interfaces = inputs
+            .interface_chains
+            .iter()
+            .map(|chain| chain.implement.to_ident());
+        output.items.extend([
+            parse_quote! { const COMPOSABLE: bool = true; },
+            parse_quote! {
+                const COMPOSABLE_IIDS: &'static [::windows_core::GUID] =
+                    &[#(<#interfaces as ::windows_core::Interface>::IID),*];
+            },
+            parse_quote! {
+                fn controlling_outer(&self) -> ::core::option::Option<&::windows_core::IInspectable> {
+                    <#composable>::outer(self)
+                }
+            },
+            parse_quote! {
+                fn composable_class_name(&self) -> &'static str {
+                    <#composable>::class_name(self)
+                }
+            },
+        ]);
+    } else {
+        output.items.push(parse_quote! {
             fn to_object(&self) -> ::windows_core::ComObject<Self::Impl> {
                 self.__com.count().add_ref();
                 unsafe {
                     ::windows_core::ComObject::from_raw(::core::ptr::NonNull::from(self))
                 }
             }
-        }
-    };
+        });
+    }
 
     let query_interface_fn = gen_query_interface(inputs);
     output.items.push(syn::ImplItem::Fn(query_interface_fn));
@@ -306,8 +381,7 @@ fn gen_impl_compose(inputs: &ImplementInputs) -> syn::Item {
     }
 }
 
-/// Generates the `query_interface` method.
-fn gen_query_interface(inputs: &ImplementInputs) -> syn::ImplItemFn {
+fn find_interfaces(inputs: &ImplementInputs) -> proc_macro2::TokenStream {
     let iid = quote! { iid };
     let queries = inputs
         .interface_chains
@@ -327,24 +401,54 @@ fn gen_query_interface(inputs: &ImplementInputs) -> syn::ImplItemFn {
             }
         });
 
-    // Dynamic casting requires that the object not contain non-static lifetimes.
-    let rust_object = if supports_dynamic_cast(inputs) {
-        let index = inputs.interface_chains.len().max(1);
-        quote! { ::core::option::Option::Some(#index) }
-    } else {
-        quote! { ::core::option::Option::None }
-    };
+    quote! { #(#queries)* ::core::option::Option::None }
+}
 
-    let agile = inputs.agile;
+fn gen_impl_composable(inputs: &ImplementInputs) -> syn::Item {
+    let impl_ident = &inputs.impl_ident;
+    let generics = &inputs.generics;
+    let generics_idents = &inputs.generics_idents;
+    let constraints = &inputs.constraints;
+    let count = vtable_count(inputs);
+    let find = find_interfaces(inputs);
 
-    let find = if inputs.interface_chains.is_empty() {
-        quote! { |_| ::core::option::Option::None }
-    } else {
-        quote! {
-            |#iid| {
-                #(#queries)*
-                ::core::option::Option::None
+    parse_quote! {
+        unsafe impl #generics ::windows_core::imp::ComposableImpl<#count> for #impl_ident::#generics_idents
+        where #constraints {
+            fn find_interface(iid: &::windows_core::GUID) -> ::core::option::Option<usize> {
+                #find
             }
+        }
+    }
+}
+
+/// Generates the `query_interface` method.
+fn gen_query_interface(inputs: &ImplementInputs) -> syn::ImplItemFn {
+    let query = if inputs.composable {
+        let composable = composable_type(inputs);
+        quote! { <#composable>::query(self, iid, interface) }
+    } else {
+        // Dynamic casting requires that the object not contain non-static lifetimes.
+        let rust_object = if supports_dynamic_cast(inputs) {
+            let index = inputs.interface_chains.len().max(1);
+            quote! { ::core::option::Option::Some(#index) }
+        } else {
+            quote! { ::core::option::Option::None }
+        };
+
+        let agile = inputs.agile;
+
+        let find = if inputs.interface_chains.is_empty() {
+            quote! { |_| ::core::option::Option::None }
+        } else {
+            let body = find_interfaces(inputs);
+            quote! { |iid| { #body } }
+        };
+
+        quote! {
+            self.__com.query_interface::<<Self as ::windows_core::IUnknownImpl>::Identity>(
+                iid, interface, #agile, #rust_object, #find,
+            )
         }
     };
 
@@ -354,22 +458,12 @@ fn gen_query_interface(inputs: &ImplementInputs) -> syn::ImplItemFn {
             iid: *const ::windows_core::GUID,
             interface: *mut *mut ::core::ffi::c_void,
         ) -> ::windows_core::HRESULT {
-            unsafe {
-                self.__com.query_interface::<<Self as ::windows_core::IUnknownImpl>::Identity>(
-                    iid,
-                    interface,
-                    #agile,
-                    #rust_object,
-                    #find,
-                )
-            }
+            unsafe { #query }
         }
     }
 }
 
-/// Generates the `T::into_outer` function. This function is part of how we construct a
-/// `ComObject<T>` from a `T`.
-fn gen_into_outer(inputs: &ImplementInputs) -> syn::ImplItem {
+fn vtables(inputs: &ImplementInputs) -> Vec<proc_macro2::TokenStream> {
     let generics_idents = &inputs.generics_idents;
     let impl_ident = &inputs.impl_ident;
 
@@ -396,6 +490,62 @@ fn gen_into_outer(inputs: &ImplementInputs) -> syn::ImplItem {
             ::windows_core::imp::Vtable::new(&#impl_ident::#generics_idents::VTABLE_RUST_OBJECT)
         });
     }
+    if inputs.composable {
+        let composable = composable_type(inputs);
+        vtables.push(quote! {
+            ::windows_core::imp::Vtable::new(&<#composable>::INNER_VTABLE)
+        });
+    }
+    vtables
+}
+
+fn gen_into_composable(inputs: &ImplementInputs) -> syn::ImplItem {
+    let generics_idents = &inputs.generics_idents;
+    let impl_ident = &inputs.impl_ident;
+    let composable = composable_type(inputs);
+    let vtables = vtables(inputs);
+
+    let mut class = quote::format_ident!("C");
+    while inputs
+        .original_type
+        .generics
+        .params
+        .iter()
+        .any(|param| match param {
+            syn::GenericParam::Type(param) => param.ident == class,
+            syn::GenericParam::Const(param) => param.ident == class,
+            syn::GenericParam::Lifetime(_) => false,
+        })
+    {
+        class = quote::format_ident!("{class}_");
+    }
+    parse_quote! {
+        /// Creates the base for a WinRT composable factory.
+        ///
+        /// # Safety
+        ///
+        /// A non-null outer must retain `inner` until teardown and be valid for all calls that
+        /// can reach the base. Callers must not use that inner to obtain interfaces without
+        /// keeping the outer alive.
+        unsafe fn into_composable<#class: ::windows_core::Interface + ::windows_core::RuntimeName>(
+            self,
+            outer: ::windows_core::Ref<'_, ::windows_core::IInspectable>,
+            inner: ::windows_core::OutRef<'_, ::windows_core::IInspectable>,
+        ) -> ::windows_core::Result<#class> {
+            unsafe {
+                <#composable>::create(outer, inner, |base| #impl_ident::#generics_idents {
+                    __com: ::windows_core::imp::ComCell::new([#(#vtables),*], base, self)
+                })
+            }
+        }
+    }
+}
+
+/// Generates the `T::into_outer` function used to construct `ComObject<T>`.
+fn gen_into_outer(inputs: &ImplementInputs) -> syn::ImplItem {
+    let generics_idents = &inputs.generics_idents;
+    let impl_ident = &inputs.impl_ident;
+    let vtables = vtables(inputs);
 
     let base = if inputs.compose {
         quote! { ::windows_core::ComposeBase::new() }
