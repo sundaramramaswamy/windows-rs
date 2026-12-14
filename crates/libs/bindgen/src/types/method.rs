@@ -107,6 +107,59 @@ impl Method {
         }
     }
 
+    pub fn composable_inner(&self, factory: &Interface) -> Option<&Param> {
+        let Type::Class(class) = &self.signature.return_type else {
+            return None;
+        };
+        let [.., outer, inner] = self.signature.params.as_slice() else {
+            return None;
+        };
+        if !outer.is_input_only()
+            || outer.ty != Type::Object
+            || !inner.is_metadata_output_only()
+            || inner.ty != Type::Object
+        {
+            return None;
+        }
+        class.def.attributes().any(|attribute| {
+            attribute.name() == "ComposableAttribute" && attribute.value().iter().any(|(_, arg)| {
+                matches!(arg, Value::TypeName(name) if name.namespace == factory.def.namespace()
+                    && name.name == factory.def.name())
+            })
+        }).then_some(inner)
+    }
+
+    pub fn write_composable_upcall(
+        &self,
+        call: TokenStream,
+        config: &Config,
+        inner: &Param,
+    ) -> TokenStream {
+        let upcall = self.write_upcall(call, true, config);
+        let inner = inner.write_ident();
+        quote! {
+            if !#inner.is_null() {
+                #inner.write(core::ptr::null_mut());
+            }
+            if !result__.is_null() {
+                result__.write(core::ptr::null_mut());
+            }
+            if #inner.is_null() || result__.is_null() || #inner == result__ {
+                return windows_core::imp::E_POINTER;
+            }
+            // The producer can write the inner before failing. Keep it owned until success.
+            let mut staged_inner__: Option<windows_core::IInspectable> = None;
+            let status__ = {
+                let #inner = (&raw mut staged_inner__).cast::<*mut core::ffi::c_void>();
+                #upcall
+            };
+            if status__.is_ok() {
+                #inner.write(staged_inner__.map_or_else(core::ptr::null_mut, windows_core::Interface::into_raw));
+            }
+            status__
+        }
+    }
+
     /// Like `write_upcall`, but for minimal event handlers returning `S_OK`.
     pub fn write_upcall_no_return(
         &self,
@@ -339,6 +392,12 @@ impl Method {
         vname: &TokenStream,
         emit_compose: bool,
     ) -> TokenStream {
+        // Only the class constructors can supply a null outer or an owned inner slot safely.
+        if kind != InterfaceKind::Composable
+            && interface.is_some_and(|factory| self.composable_inner(factory).is_some())
+        {
+            return TokenStream::new();
+        }
         let params = if kind == InterfaceKind::Composable {
             &self.signature.params[..self.signature.params.len() - 2]
         } else {

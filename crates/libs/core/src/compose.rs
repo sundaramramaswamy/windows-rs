@@ -53,8 +53,13 @@ impl ComposeBase {
 ///
 /// The `windows-implement` proc macro implements this trait for types marked with
 /// `#[implement(..., Compose = true)]`. The first interface must derive from `IInspectable`.
+///
+/// # Safety
+///
+/// The returned outer must control the composed object's identity and lifetime. The slot must
+/// be empty, belong to the outer, and retain the inner until the outer is destroyed.
 #[doc(hidden)]
-pub trait Compose: Sized {
+pub unsafe trait Compose: Sized {
     /// Returns the outer `IInspectable` for `implementation` together with a mutable
     /// reference to the slot where the runtime should write back the inner non-delegating
     /// `IInspectable`.

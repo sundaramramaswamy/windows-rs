@@ -115,7 +115,7 @@ pub fn write_impl_field_methods<M: MethodItem>(
 // Shared `_Impl` trait method emitter.
 pub fn write_impl_trait_methods<M: MethodItem>(
     methods: &[MethodOrName<M>],
-    mut signature: impl FnMut(&M) -> TokenStream,
+    mut declaration: impl FnMut(&TokenStream, &M) -> TokenStream,
 ) -> Vec<TokenStream> {
     let mut names = MethodNames::new();
     methods
@@ -123,8 +123,7 @@ pub fn write_impl_trait_methods<M: MethodItem>(
         .map(|method| match method {
             MethodOrName::Method(method) => {
                 let name = names.add(method.def());
-                let sig = signature(method);
-                quote! { fn #name #sig; }
+                declaration(&name, method)
             }
             _ => quote! {},
         })
@@ -353,10 +352,12 @@ impl Interface {
                         true,
                     );
 
-                    method_tokens.combine(quote! {
-                        #cfg
-                        #method
-                    });
+                    if !method.is_empty() {
+                        method_tokens.combine(quote! {
+                            #cfg
+                            #method
+                        });
+                    }
                 }
 
                 for interface in &required_interfaces {
@@ -386,10 +387,12 @@ impl Interface {
                             iterable = Some((interface, method_names.last_name(def)));
                         }
 
-                        method_tokens.combine(quote! {
-                            #cfg
-                            #method
-                        });
+                        if !method.is_empty() {
+                            method_tokens.combine(quote! {
+                                #cfg
+                                #method
+                            });
+                        }
                     }
                 }
 
@@ -513,7 +516,11 @@ impl Interface {
                     let name = names.add(method.def);
                     let signature = method.write_abi(config, true);
                     let call = quote! { #impl_name::#name };
-                    let upcall = method.write_upcall(call, true, config);
+                    let upcall = if let Some(inner) = method.composable_inner(self) {
+                        method.write_composable_upcall(call, config, inner)
+                    } else {
+                        method.write_upcall(call, true, config)
+                    };
 
                     quote! {
                         unsafe extern "system" fn #name<#constraints Identity: #impl_name <#(#generics,)*>, const OFFSET: isize> (#signature) -> windows_core::HRESULT {
@@ -527,8 +534,19 @@ impl Interface {
                 _ => quote! {},
             }).collect();
 
-                    let trait_methods = write_impl_trait_methods(&methods, |method| {
-                        method.write_impl_signature(config, true, true)
+                    let trait_methods = write_impl_trait_methods(&methods, |name, method| {
+                        let signature = method.write_impl_signature(config, true, true);
+                        if method.composable_inner(self).is_some() {
+                            quote! {
+                                /// # Safety
+                                ///
+                                /// A non-null outer must retain the inner until teardown and
+                                /// support `AddRef` during construction.
+                                unsafe fn #name #signature;
+                            }
+                        } else {
+                            quote! { fn #name #signature; }
+                        }
                     });
 
                     let requires = if required_interfaces.is_empty() {

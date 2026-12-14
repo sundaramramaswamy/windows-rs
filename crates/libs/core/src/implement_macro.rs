@@ -371,7 +371,7 @@ macro_rules! __implement_decl {
         { [$($gp:ident),*] { $($wc:tt)* } [$($const:tt)?] [$($compose:ident)?] [$agile:literal] $vis:vis $name:ident $impl_name:ident }
         $first:ty
     ) => {
-        impl<$($gp),*> $crate::Compose for $name<$($gp),*> where $($wc)* {
+        unsafe impl<$($gp),*> $crate::Compose for $name<$($gp),*> where $($wc)* {
             unsafe fn compose<'a>(
                 implementation: Self,
             ) -> ($crate::IInspectable, &'a mut ::core::option::Option<$crate::IInspectable>) {

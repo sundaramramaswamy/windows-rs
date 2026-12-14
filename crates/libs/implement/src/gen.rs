@@ -292,7 +292,7 @@ fn gen_impl_compose(inputs: &ImplementInputs) -> syn::Item {
     }
 
     parse_quote! {
-        impl #generics ::windows_core::Compose for #original_ident::#generics_idents where #constraints {
+        unsafe impl #generics ::windows_core::Compose for #original_ident::#generics_idents where #constraints {
             unsafe fn compose<#lifetime>(
                 implementation: Self,
             ) -> (::windows_core::IInspectable, &#lifetime mut ::core::option::Option<::windows_core::IInspectable>) {

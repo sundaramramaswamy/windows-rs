@@ -1,6 +1,41 @@
 include!(concat!(env!("OUT_DIR"), "/generated_tests.rs"));
 
 #[test]
+fn composition_factory_requires_an_unsafe_outer() {
+    let scratch = std::path::Path::new(env!("OUT_DIR")).join("composition-factory");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let metadata = scratch.join("input.winmd");
+    windows_rdl::reader()
+        .input("input/minimal_compose_target.rdl")
+        .output(&metadata)
+        .write()
+        .unwrap();
+    for full in [false, true] {
+        let output = scratch.join(if full { "full.rs" } else { "minimal.rs" });
+        let mut builder = windows_bindgen::builder();
+        builder
+            .input(&metadata)
+            .filter("Test")
+            .implement_all()
+            .output(&output);
+        if full {
+            builder.full();
+        } else {
+            builder.compose("Test.Base");
+        }
+        builder.write();
+        let source = std::fs::read_to_string(output).unwrap();
+        assert!(source.contains("unsafe fn CreateInstance("));
+        assert!(!source.contains("pub fn CreateInstance("));
+        assert!(source.contains(if full {
+            "pub fn new("
+        } else {
+            "pub fn compose<"
+        }));
+    }
+}
+
+#[test]
 fn read_only_pointer_levels() {
     let scratch = std::path::Path::new(env!("OUT_DIR")).join("read-only");
     std::fs::create_dir_all(&scratch).unwrap();

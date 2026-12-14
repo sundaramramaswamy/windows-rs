@@ -111,30 +111,6 @@ windows_core::imp::interface_hierarchy!(
     windows_core::IUnknown,
     windows_core::IInspectable
 );
-impl IBaseFactory {
-    pub fn CreateInstance<P0>(
-        &self,
-        outer: P0,
-        inner: &mut Option<windows_core::IInspectable>,
-    ) -> windows_core::Result<Base>
-    where
-        P0: windows_core::Param<windows_core::IInspectable>,
-    {
-        if core::mem::needs_drop::<Option<windows_core::IInspectable>>() {
-            *inner = unsafe { core::mem::zeroed() };
-        }
-        unsafe {
-            let mut result__ = core::mem::zeroed();
-            (windows_core::Interface::vtable(self).CreateInstance)(
-                windows_core::Interface::as_raw(self),
-                outer.param().abi(),
-                inner as *mut _ as _,
-                &mut result__,
-            )
-            .and_then(|| windows_core::imp::from_abi(result__))
-        }
-    }
-}
 #[repr(C)]
 pub struct IBaseFactory_Vtbl {
     pub base__: windows_core::IInspectable_Vtbl,
@@ -169,30 +145,6 @@ windows_core::imp::interface_hierarchy!(
     windows_core::IUnknown,
     windows_core::IInspectable
 );
-impl IDerivedFactory {
-    pub fn CreateInstance<P0>(
-        &self,
-        outer: P0,
-        inner: &mut Option<windows_core::IInspectable>,
-    ) -> windows_core::Result<Derived>
-    where
-        P0: windows_core::Param<windows_core::IInspectable>,
-    {
-        if core::mem::needs_drop::<Option<windows_core::IInspectable>>() {
-            *inner = unsafe { core::mem::zeroed() };
-        }
-        unsafe {
-            let mut result__ = core::mem::zeroed();
-            (windows_core::Interface::vtable(self).CreateInstance)(
-                windows_core::Interface::as_raw(self),
-                outer.param().abi(),
-                inner as *mut _ as _,
-                &mut result__,
-            )
-            .and_then(|| windows_core::imp::from_abi(result__))
-        }
-    }
-}
 #[repr(C)]
 pub struct IDerivedFactory_Vtbl {
     pub base__: windows_core::IInspectable_Vtbl,

@@ -345,8 +345,9 @@ impl CppInterface {
                 _ => quote! {},
             }).collect();
 
-                let trait_methods = write_impl_trait_methods(&methods, |method| {
-                    method.write_impl_signature(config)
+                let trait_methods = write_impl_trait_methods(&methods, |name, method| {
+                    let signature = method.write_impl_signature(config);
+                    quote! { fn #name #signature; }
                 });
 
                 let impl_base = base_interfaces.last().map(|ty| ty.write_impl_name(config));

@@ -64,6 +64,9 @@ impl Class {
                         &vname,
                         true,
                     );
+                    if method.is_empty() {
+                        continue;
+                    }
 
                     if interface.type_name() == TypeName::IIterable
                         && !matches!(
@@ -104,10 +107,12 @@ impl Class {
                         needs_compose,
                     );
 
-                    methods.combine(quote! {
-                        #cfg
-                        #method
-                    });
+                    if !method.is_empty() {
+                        methods.combine(quote! {
+                            #cfg
+                            #method
+                        });
+                    }
                 }
             }
         }
